@@ -100,10 +100,11 @@ then `sudo apparmor_parser -r /etc/apparmor.d/usr.sbin.cupsd`.
 ## Final PPD state (`/etc/cups/ppd/KONICA_MINOLTA_206.ppd`)
 
 ```sh
-sudo grep -n -E "^\*cupsFilter|^\*DefaultPageSize|^\*DefaultDuplex|^\*DefaultDuplexer|^\*cupsBackSide|^\*DefaultResolution" \
+sudo grep -n -E "^\*cupsFilter|^\*OCM_resourceDir|^\*DefaultPageSize|^\*DefaultDuplex|^\*DefaultDuplexer|^\*cupsBackSide|^\*DefaultResolution" \
   /etc/cups/ppd/KONICA_MINOLTA_206.ppd
 # 39:*cupsFilter: "application/vnd.cups-raster 0 /usr/local/lib/konica/KonicaMinolta/245igdi/Filters/245igdirf"
-# 50:*cupsBackSide: Rotated
+# 50:*OCM_resourceDir: "/usr/lib/cups/filter/KonicaMinolta/245igdi"
+# 51:*cupsBackSide: Rotated
 # 136:*DefaultDuplexer: true
 # 143:*DefaultDuplex: None            ← single-sided default; duplex is selected per job
 # 158:*DefaultPageSize: A4
@@ -116,10 +117,17 @@ Other relevant facts:
   margins live on the `konica206uri` real-margin driver, not here).
 - `*Duplex DuplexNoTumble/Long Edge: "<</Duplex true/Tumble false>>setpagedevice"`,
   `*Duplex DuplexTumble/Short Edge: "<</Duplex true/Tumble true>>setpagedevice"`.
-- `*cupsBackSide: Rotated` (line 50) is **required for correct duplex orientation**
-  — deleting it makes the back side print at the wrong edge. PPD comment lines must
-  start with `*` (use `*%`); a `#` comment makes CUPS reject the PPD with
-  `Missing asterisk in column 1`.
+- `*OCM_resourceDir` is **required** for `245igdirf`: the closed-source filter
+  resolves its halftones/OCM/config data relative to this directory. It must point
+  at `/usr/lib/cups/filter/KonicaMinolta/245igdi`, which is a symlink to
+  `/usr/local/lib/konica/KonicaMinolta/245igdi`. Without the line the filter opens
+  `./Halftones/COPA.DEFAULT.600x600.hft` relative to CUPS's cwd (`/`) and exits with
+  status 2; see Cause E below. (This is the line the `konica-retrofit` PPDs already
+  carry; a PPD copied from elsewhere may be missing it.)
+- `*cupsBackSide: Rotated` (line 51 once `OCM_resourceDir` is present) is **required
+  for correct duplex orientation** — deleting it makes the back side print at the
+  wrong edge. PPD comment lines must start with `*` (use `*%`); a `#` comment makes
+  CUPS reject the PPD with `Missing asterisk in column 1`.
 - `.Borderless` entries in `lpoptions -l` (e.g. `A4.Borderless`) are synthesized by
   `libppd`, not present in the PPD — ignore them.
 
@@ -248,6 +256,50 @@ while still reloading PPD/filter state — re-submitting the same job once the
 restart settled printed fine. If you see it, wait a few seconds and reprint
 before changing anything.
 
+### Cause E — `245igdirf … status 2`, then `pdftoraster filter function failed`
+
+Log signature (job 317):
+
+```
+D [Job 317] PID … (245igdirf) stopped with status 2.
+D [Job 317] Sent 0 bytes...
+E [Job 317] cfFilterPDFToRaster: Cannot write page 2 header
+E [Job 317] pdftoraster filter function failed.
+D [Job 317] PID … (pdftoraster) stopped with status 1.
+```
+
+What happened: the PPD had been rebuilt from a copy that lacked
+`*OCM_resourceDir`. The vendor binary resolves `./Halftones/…` (and its OCM,
+profiles and colorworlds) relative to the directory named there; without it it
+tries `./Halftones/COPA.DEFAULT.600x600.hft` relative to cupsd's cwd (`/`), gets
+`ENOENT`, and exits 2 before emitting any device data. `pdftoraster` then cannot
+write the next page and dies with SIGPIPE — CUPS reports the *downstream*
+failure (`pdftoraster filter function failed`), exactly like Cause A masks the
+real failing stage.
+
+Confirm with `strace`:
+
+```
+openat(AT_FDCWD, "./Halftones/COPA.DEFAULT.600x600.hft", O_RDONLY) = -1 ENOENT
+exit_group(2)
+```
+
+Fix: add `*OCM_resourceDir: "/usr/lib/cups/filter/KonicaMinolta/245igdi"` to the
+queue PPD and reload it (`lpadmin -p KONICA_MINOLTA_206 -P <ppd>`, or restart
+cups), then reprint/restart the job. Verify the symlink exists:
+
+```sh
+ls -ld /usr/lib/cups/filter/KonicaMinolta/245igdi
+# -> /usr/local/lib/konica/KonicaMinolta/245igdi
+```
+
+No root-level symlinks are needed — the vendor tree in
+`/usr/local/lib/konica/KonicaMinolta/245igdi` is complete. To test the filter
+without printing, generate a raster with `cupsfilter -p <ppd> -m
+application/vnd.cups-raster file.pdf` and run `245igdirf` manually from `/` with
+`PPD=<ppd>`; a healthy 1-page A4 simplex raster yields ~58,301 bytes of PJL and
+exit status 0.
+
 ### Quick triage table
 
 | What the log says | Meaning | Fix |
@@ -255,6 +307,7 @@ before changing anything.
 | `gstoraster filter failed`, Ghostscript status 255 | gs crashed (ICC / 0-byte raster) | PPD without ICC lines + `pdftoraster` via convs edit (§1, §2) |
 | `245igdirf … status 113 (Permission denied)` + AppArmor `DENIED` | filter blocked at exec | AppArmor rule (§4) |
 | `Unable to start filter … No such file or directory` | `*cupsFilter` target missing | fix PPD path / restore file, restart cups |
+| `245igdirf … status 2` + `pdftoraster filter function failed` | missing `*OCM_resourceDir` (filter cannot find `./Halftones/…`) | restore PPD line + `lpadmin -P` / restart cups (Cause E) |
 | `Cannot open raster stream` right after a restart | daemon mid-reload | wait, reprint |
 | `… exited with no errors` + `Sent N bytes` + `Job completed` | healthy — not a failure | — |
 
@@ -274,7 +327,8 @@ before changing anything.
 2. `lpadmin -p KONICA_MINOLTA_206 -v "<DeviceURI above>" -P <full-bleed PPD> -E`
 3. Edit PPD: `DefaultPageSize A4`, `DefaultDuplexer true`, `DefaultDuplex None`,
    keep `*cupsBackSide: Rotated`, delete `*cupsICCProfile` lines, set `*cupsFilter`
-   to the patched `245igdirf`.
+   to the patched `245igdirf`, **and keep/add
+   `*OCM_resourceDir: "/usr/lib/cups/filter/KonicaMinolta/245igdi"`** (Cause E).
 4. Comment out the two `gstoraster` lines in `cupsfilters-ghostscript.convs`
    (keep the `.orig` backup).
 5. Remove any stale `KONICA_MINOLTA_206___` colord profile.
