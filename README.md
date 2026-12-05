@@ -26,8 +26,11 @@ How the `KONICA_MINOLTA_206` classic CUPS queue was created on Ubuntu 26.04
 ```
 GUI ──▶ cupsd (:631) ──▶ legacy-printer-app / konica206uri (PAPPL, :8000, primary queue)
                         classic CUPS queue KONICA_MINOLTA_206 (this doc, CUPS-2.x fallback)
-                              │ pdftopdf → pdftoraster (poppler) → 245igdirf → usb backend
+                              │ pdftopdf → gstoraster (default) → 245igdirf → usb backend
 ```
+
+> Note: an earlier local workaround forced `pdftoraster` (poppler) for the
+> PDF→CUPS-Raster path; that override has been removed (see §2).
 
 `konica206uri` (PAPPL) is the system default and primary queue; duplex there rides on
 the IPP `sides` attribute. `KONICA_MINOLTA_206` is the classic native CUPS queue
@@ -59,26 +62,34 @@ All four had to be fixed — each one alone still produced no output.
 **Fix:** delete all `*cupsICCProfile` lines from the queue PPD
 (verify with `grep -c cupsICCProfile …` → `0`).
 
-### 2. `gstoraster` emits 0 bytes with this PPD on gs 10.06
+### 2. `gstoraster` emitted 0 bytes with this PPD on gs 10.06 (override later removed)
 
 `gs -sDEVICE=cups -c '<</.HWMargins…>>setpagedevice'` produced a 0-byte raster,
-while poppler's `pdftoraster` renders fine. So the `gstoraster` MIME mappings were
-disabled and poppler (cost 100) takes over:
+while poppler's `pdftoraster` rendered fine. As a workaround, the `gstoraster` MIME
+mappings for the PDF/PostScript → CUPS-Raster path were temporarily disabled so
+poppler (`pdftoraster`, cost 100) took over.
 
-`/usr/share/cups/mime/cupsfilters-ghostscript.convs` (backup: same path + `.orig`):
+**Current/default state (restored):** the local override was removed and the system
+was returned to the Ubuntu/cups-filters package default. `gstoraster` is preferred
+(cost 99) over `pdftoraster` (cost 100) for the overlapping PDF→raster conversions,
+including `application/vnd.cups-pdf -> application/vnd.cups-raster`:
+
+`/usr/share/cups/mime/cupsfilters-ghostscript.convs` (package default):
 
 ```
-# DISABLED-gstoraster-broken-on-gs-10.06 application/vnd.cups-pdf	application/vnd.cups-raster	99	gstoraster
-# DISABLED-gstoraster-broken-on-gs-10.06 application/vnd.cups-postscript	application/vnd.cups-raster	175	gstoraster
+application/vnd.cups-pdf	application/vnd.cups-raster	99	gstoraster
+application/vnd.cups-pdf	image/pwg-raster		99	gstoraster
+application/vnd.cups-pdf	image/urf			99	gstoraster
+application/vnd.cups-pdf	application/PCLm		99	gstoraster
+application/vnd.cups-postscript	application/vnd.cups-raster	175	gstoraster
 ```
 
-> **Upgrade protection (applied):** this file is registered with
-> `sudo dpkg-divert --add --rename
-> /usr/share/cups/mime/cupsfilters-ghostscript.convs`, so `cups-filters`
-> upgrades (including release upgrades) install upstream to
-> `….convs.distrib` and leave this edited copy in place.
-> Verify with `dpkg-divert --list | grep ghostscript`.
-> Revert with `sudo dpkg-divert --remove --rename <path>`.
+> **Local override removed:** the previous `dpkg-divert` on
+> `/usr/share/cups/mime/cupsfilters-ghostscript.convs` was removed and the
+> package-default file restored (`sudo dpkg-divert --remove --local <path>` + restore
+> the packaged file), then CUPS restarted. Verify with
+> `dpkg-divert --list | grep ghostscript` (no output) and
+> `grep gstoraster /usr/share/cups/mime/cupsfilters-ghostscript.convs`.
 
 ### 3. Stale colord profile broke color management
 
@@ -205,11 +216,13 @@ What happened, step by step:
    exited (status 7/9). CUPS reports the *first* failed stage, hence the message
    names `gstoraster` even though two stages died.
 
-Fix (both halves are required): delete the `*cupsICCProfile` lines from the PPD
-(§1), **and** disable the two `gstoraster → cups-raster` MIME mappings so
-poppler's `pdftoraster` renders instead (§2, now protected by `dpkg-divert`).
-A healthy run logs `pdftoraster … exited with no errors` followed by
-`245igdirf … exited with no errors`.
+Fix (as applied at the time): delete the `*cupsICCProfile` lines from the PPD
+(§1), **and** (temporarily) disable the two `gstoraster → cups-raster` MIME
+mappings so poppler's `pdftoraster` renders instead (§2). The gstoraster
+override was later removed to restore default Ubuntu behaviour (gstoraster
+preferred over pdftoraster); see §2 for the current state.
+A healthy run logs `pdftoraster … exited with no errors` (or `gstoraster` when
+using the default) followed by `245igdirf … exited with no errors`.
 
 ### Cause B — `245igdirf stopped with status 113 (Permission denied)`
 
@@ -304,7 +317,7 @@ exit status 0.
 
 | What the log says | Meaning | Fix |
 |---|---|---|
-| `gstoraster filter failed`, Ghostscript status 255 | gs crashed (ICC / 0-byte raster) | PPD without ICC lines + `pdftoraster` via convs edit (§1, §2) |
+| `gstoraster filter failed`, Ghostscript status 255 | gs crashed (ICC / 0-byte raster) | PPD without ICC lines; if needed, temporary `pdftoraster` override via convs edit (§1, §2; override was later removed — default restored) |
 | `245igdirf … status 113 (Permission denied)` + AppArmor `DENIED` | filter blocked at exec | AppArmor rule (§4) |
 | `Unable to start filter … No such file or directory` | `*cupsFilter` target missing | fix PPD path / restore file, restart cups |
 | `245igdirf … status 2` + `pdftoraster filter function failed` | missing `*OCM_resourceDir` (filter cannot find `./Halftones/…`) | restore PPD line + `lpadmin -P` / restart cups (Cause E) |
@@ -329,8 +342,10 @@ exit status 0.
    keep `*cupsBackSide: Rotated`, delete `*cupsICCProfile` lines, set `*cupsFilter`
    to the patched `245igdirf`, **and keep/add
    `*OCM_resourceDir: "/usr/lib/cups/filter/KonicaMinolta/245igdi"`** (Cause E).
-4. Comment out the two `gstoraster` lines in `cupsfilters-ghostscript.convs`
-   (keep the `.orig` backup).
+4. Keep the package-default `cupsfilters-ghostscript.convs` (gstoraster preferred
+   over pdftoraster). The earlier local workaround that disabled gstoraster for
+   PDF/PostScript→CUPS-Raster was removed; do not add a `dpkg-divert` override
+   unless you intentionally need to reproduce the old workaround.
 5. Remove any stale `KONICA_MINOLTA_206___` colord profile.
 6. Add the AppArmor `Cxr -> third_party` rule, reload the profile.
 7. `sudo systemctl restart cups`, then print the simplex test, then the 2-page
